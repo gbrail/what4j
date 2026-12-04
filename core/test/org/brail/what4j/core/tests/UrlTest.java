@@ -10,13 +10,9 @@ import java.io.IOException;
 
 @TestBaseDir(
     value = "wpt/url",
-    // Needs the Fetch `Request` and `Response` classes, which are not
-    // implemented yet.
     exclude = {
-      // Not implemented yet.
       // Needs the WebIDL test harness, which is not wired up yet.
       "idlharness.any.js",
-      "urlencoded-parser.any.js"
     })
 public class UrlTest extends BaseTest {
   @Override
@@ -24,8 +20,12 @@ public class UrlTest extends BaseTest {
     launcher.setFetchBase("wpt/url");
     launcher.addSetupCallback(
         (cx, s) -> {
+          var miniFetch = s.get("fetch", s);
           var w = new What4J(cx, s);
           w.load(cx, s, "URL");
+          w.load(cx, s, "Fetch");
+          // UrlTest's JSON-driven tests use MinimalFetch for relative fixture files.
+          s.put("fetch", s, miniFetch);
         });
   }
 }

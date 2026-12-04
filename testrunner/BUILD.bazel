@@ -16,6 +16,7 @@ java_library(
     resources = glob(["scripts/*.js"]) + ["//:harness_source"],
     visibility = ["//visibility:public"],
     deps = [
+        "//core",
         "@bazel_tools//tools/java/runfiles",
         "@maven//:org_jsoup_jsoup",
         "@maven//:org_junit_jupiter_junit_jupiter_api",

@@ -1,17 +1,14 @@
-// WHATWG Streams: readable and writable streams, transform streams, and
-// queuing strategies.
+// WHATWG Streams: readable, readable byte, writable, and transform streams,
+// and queuing strategies.
 //
-// Implements the ReadableStream class (with its default controller and
-// default reader), the ReadableStreamDefaultReader class, the
-// ReadableStream.from() static, ReadableStream.tee(), and asynchronous
-// iteration over readable streams; the WritableStream class (with its
-// default controller and default writer); the TransformStream class
+// Implements the ReadableStream class (with both default and byte stream
+// controllers, default and BYOB readers, BYOB requests, ReadableStream.from(),
+// ReadableStream.tee(), and asynchronous iteration); the WritableStream class
+// (with its default controller and default writer); the TransformStream class
 // (with its default controller); ReadableStream.pipeTo() (piping) and
 // ReadableStream.pipeThrough(); and the CountQueuingStrategy and
 // ByteLengthQueuingStrategy built-in queuing strategies, as specified in
 // the WHATWG Streams standard (specs/streams.bs).
-//
-// Readable byte streams (type: "bytes") are not implemented yet.
 
 // Well-known symbols that the pinned Rhino build does not define. Babel's
 // async-to-promises helpers use the same fallback, so defining these here
@@ -43,6 +40,17 @@ const kCancelAlgorithm = Symbol("cancelAlgorithm");
 
 const kClosedPromise = Symbol("closedPromise");
 const kReadRequests = Symbol("readRequests");
+
+// ReadableByteStreamController / BYOB slots.
+const kAutoAllocateChunkSize = Symbol("autoAllocateChunkSize");
+const kByobRequest = Symbol("byobRequest");
+const kPendingPullIntos = Symbol("pendingPullIntos");
+const kReadIntoRequests = Symbol("readIntoRequests");
+const kView = Symbol("view");
+const kIsByobRequest = Symbol("isByobRequest");
+const kCancelSteps = Symbol("cancelSteps");
+const kPullSteps = Symbol("pullSteps");
+const kReleaseSteps = Symbol("releaseSteps");
 
 const kIteratorReader = Symbol("iteratorReader");
 const kPreventCancel = Symbol("preventCancel");
@@ -93,9 +101,124 @@ const kFlushAlgorithm = Symbol("flushAlgorithm");
 // (Context.enqueueMicrotask), the same queue the engine schedules Promise
 // reactions on, rather than routing it through the Promise machinery.
 const queueMicrotask = getBinding("microtask").queueMicrotask;
+const internalBinding = getBinding("internal");
 
 function typeError(message) {
   return new TypeError(message);
+}
+
+// ======================================================================
+// Buffer / TypedArray / WebIDL helpers for byte streams
+// ======================================================================
+
+const ArrayBufferCtor = ArrayBuffer;
+const Uint8ArrayCtor = Uint8Array;
+const DataViewCtor = DataView;
+const SharedArrayBufferCtor =
+    typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined;
+
+const arrayBufferDetachedGetter =
+    Object.getOwnPropertyDescriptor(ArrayBufferCtor.prototype, "detached").get;
+const arrayBufferByteLengthGetter =
+    Object.getOwnPropertyDescriptor(ArrayBufferCtor.prototype, "byteLength").get;
+const arrayBufferTransfer = ArrayBufferCtor.prototype.transfer;
+
+const TYPED_ARRAY_CTORS = [
+  Uint8Array,
+  Int8Array,
+  Uint8ClampedArray,
+  Uint16Array,
+  Int16Array,
+  Uint32Array,
+  Int32Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+];
+if (typeof Float16Array === "function") {
+  TYPED_ARRAY_CTORS.push(Float16Array);
+}
+
+function isSharedArrayBuffer(buffer) {
+  return SharedArrayBufferCtor !== undefined && buffer instanceof SharedArrayBufferCtor;
+}
+
+function isDetachedBuffer(buffer) {
+  if (isSharedArrayBuffer(buffer)) {
+    return false;
+  }
+  return arrayBufferDetachedGetter.call(buffer);
+}
+
+function bufferByteLength(buffer) {
+  if (isSharedArrayBuffer(buffer)) {
+    return buffer.byteLength;
+  }
+  return arrayBufferByteLengthGetter.call(buffer);
+}
+
+function canTransferArrayBuffer(buffer) {
+  if (isSharedArrayBuffer(buffer)) {
+    return false;
+  }
+  return !isDetachedBuffer(buffer);
+}
+
+function transferArrayBuffer(buffer) {
+  if (isSharedArrayBuffer(buffer)) {
+    throw typeError("Cannot transfer a SharedArrayBuffer");
+  }
+  if (isDetachedBuffer(buffer)) {
+    throw typeError("Cannot transfer a detached ArrayBuffer");
+  }
+  return arrayBufferTransfer.call(buffer);
+}
+
+function copyDataBlockBytes(toBuffer, toIndex, fromBuffer, fromIndex, count) {
+  if (count === 0) {
+    return;
+  }
+  new Uint8ArrayCtor(toBuffer, toIndex, count).set(
+      new Uint8ArrayCtor(fromBuffer, fromIndex, count));
+}
+
+function cloneArrayBuffer(srcBuffer, srcByteOffset, srcLength) {
+  const newBuffer = new ArrayBufferCtor(srcLength);
+  if (srcLength > 0) {
+    copyDataBlockBytes(newBuffer, 0, srcBuffer, srcByteOffset, srcLength);
+  }
+  return newBuffer;
+}
+
+function cloneAsUint8Array(view) {
+  const buffer = cloneArrayBuffer(view.buffer, view.byteOffset, view.byteLength);
+  return new Uint8ArrayCtor(buffer);
+}
+
+function getViewTypeInfo(view) {
+  if (view instanceof DataViewCtor) {
+    return { ctor: DataViewCtor, elementSize: 1, isDataView: true };
+  }
+  for (var i = 0; i < TYPED_ARRAY_CTORS.length; i++) {
+    const Ctor = TYPED_ARRAY_CTORS[i];
+    if (view instanceof Ctor) {
+      return { ctor: Ctor, elementSize: Ctor.BYTES_PER_ELEMENT, isDataView: false };
+    }
+  }
+  throw typeError("Provided value is not an ArrayBufferView.");
+}
+
+function enforceRangeUnsignedLongLong(value) {
+  const num = Number(value);
+  if (num !== num || !Number.isFinite(num)) {
+    throw typeError("Value is outside the 'unsigned long long' value range.");
+  }
+  const intVal = num < 0 ? Math.ceil(num) : Math.floor(num);
+  if (intVal < 0 || intVal >= 18446744073709551616) {
+    throw typeError("Value is outside the 'unsigned long long' value range.");
+  }
+  return intVal === 0 ? 0 : intVal;
 }
 
 // ======================================================================
@@ -196,14 +319,42 @@ function isReadableStreamLocked(stream) {
   return stream[kReader] !== undefined;
 }
 
+// ReadableStreamHasDefaultReader(stream)
+function readableStreamHasDefaultReader(stream) {
+  const reader = stream[kReader];
+  if (reader === undefined) {
+    return false;
+  }
+  return reader[kReadRequests] !== undefined;
+}
+
+// ReadableStreamHasBYOBReader(stream)
+function readableStreamHasBYOBReader(stream) {
+  const reader = stream[kReader];
+  if (reader === undefined) {
+    return false;
+  }
+  return reader[kReadIntoRequests] !== undefined;
+}
+
 // ReadableStreamGetNumReadRequests(stream)
 function readableStreamGetNumReadRequests(stream) {
   return stream[kReader][kReadRequests].length;
 }
 
+// ReadableStreamGetNumReadIntoRequests(stream)
+function readableStreamGetNumReadIntoRequests(stream) {
+  return stream[kReader][kReadIntoRequests].length;
+}
+
 // ReadableStreamAddReadRequest(stream, readRequest)
 function readableStreamAddReadRequest(stream, readRequest) {
   stream[kReader][kReadRequests].push(readRequest);
+}
+
+// ReadableStreamAddReadIntoRequest(stream, readRequest)
+function readableStreamAddReadIntoRequest(stream, readRequest) {
+  stream[kReader][kReadIntoRequests].push(readRequest);
 }
 
 // ReadableStreamFulfillReadRequest(stream, chunk, done)
@@ -217,6 +368,17 @@ function readableStreamFulfillReadRequest(stream, chunk, done) {
   }
 }
 
+// ReadableStreamFulfillReadIntoRequest(stream, chunk, done)
+function readableStreamFulfillReadIntoRequest(stream, chunk, done) {
+  const reader = stream[kReader];
+  const readIntoRequest = reader[kReadIntoRequests].shift();
+  if (done) {
+    readIntoRequest.close(chunk);
+  } else {
+    readIntoRequest.chunk(chunk);
+  }
+}
+
 // ReadableStreamClose(stream)
 function readableStreamClose(stream) {
   stream[kState] = "closed";
@@ -225,10 +387,12 @@ function readableStreamClose(stream) {
     return;
   }
   reader[kClosedPromise].resolve(undefined);
-  const readRequests = reader[kReadRequests];
-  reader[kReadRequests] = [];
-  for (var i = 0; i < readRequests.length; i++) {
-    readRequests[i].close();
+  if (readableStreamHasDefaultReader(stream)) {
+    const readRequests = reader[kReadRequests];
+    reader[kReadRequests] = [];
+    for (var i = 0; i < readRequests.length; i++) {
+      readRequests[i].close();
+    }
   }
 }
 
@@ -245,10 +409,10 @@ function readableStreamError(stream, e) {
       undefined,
       function () {}
   ); // mark the rejection as handled
-  const readRequests = reader[kReadRequests];
-  reader[kReadRequests] = [];
-  for (var i = 0; i < readRequests.length; i++) {
-    readRequests[i].error(e);
+  if (readableStreamHasDefaultReader(stream)) {
+    defaultReaderErrorReadRequests(reader, e);
+  } else {
+    byobReaderErrorReadIntoRequests(reader, e);
   }
 }
 
@@ -262,7 +426,15 @@ function readableStreamCancel(stream, reason) {
     return Promise.reject(stream[kStoredError]);
   }
   readableStreamClose(stream);
-  const sourceCancelPromise = defaultControllerCancelSteps(stream[kController], reason);
+  const reader = stream[kReader];
+  if (reader !== undefined && readableStreamHasBYOBReader(stream)) {
+    const readIntoRequests = reader[kReadIntoRequests];
+    reader[kReadIntoRequests] = [];
+    for (var i = 0; i < readIntoRequests.length; i++) {
+      readIntoRequests[i].close(undefined);
+    }
+  }
+  const sourceCancelPromise = stream[kController][kCancelSteps](reason);
   return sourceCancelPromise.then(
       function () {
         return undefined;
@@ -522,6 +694,18 @@ ReadableStreamDefaultController.prototype.error = function (e) {
   defaultControllerError(this, e);
 };
 
+ReadableStreamDefaultController.prototype[kCancelSteps] = function (reason) {
+  return defaultControllerCancelSteps(this, reason);
+};
+
+ReadableStreamDefaultController.prototype[kPullSteps] = function (readRequest) {
+  defaultControllerPullSteps(this, readRequest);
+};
+
+ReadableStreamDefaultController.prototype[kReleaseSteps] = function () {
+  defaultControllerReleaseSteps();
+};
+
 // ======================================================================
 // ReadableStreamDefaultReader
 // ======================================================================
@@ -596,7 +780,7 @@ function readerGenericRelease(reader) {
         function () {}
     ); // mark the rejection as handled
   }
-  defaultControllerReleaseSteps();
+  stream[kController][kReleaseSteps]();
   stream[kReader] = undefined;
   reader[kStream] = undefined;
 }
@@ -610,6 +794,15 @@ function defaultReaderErrorReadRequests(reader, e) {
   }
 }
 
+// ReadableStreamBYOBReaderErrorReadIntoRequests(reader, e)
+function byobReaderErrorReadIntoRequests(reader, e) {
+  const readIntoRequests = reader[kReadIntoRequests];
+  reader[kReadIntoRequests] = [];
+  for (var i = 0; i < readIntoRequests.length; i++) {
+    readIntoRequests[i].error(e);
+  }
+}
+
 // ReadableStreamDefaultReaderRead(reader, readRequest)
 function defaultReaderRead(reader, readRequest) {
   const stream = reader[kStream];
@@ -620,7 +813,7 @@ function defaultReaderRead(reader, readRequest) {
   } else if (state === "errored") {
     readRequest.error(stream[kStoredError]);
   } else {
-    defaultControllerPullSteps(stream[kController], readRequest);
+    stream[kController][kPullSteps](readRequest);
   }
 }
 
@@ -631,11 +824,29 @@ function defaultReaderRelease(reader) {
       reader, typeError("ReadableStreamDefaultReader was released"));
 }
 
+// ReadableStreamBYOBReaderRead(reader, view, min, readIntoRequest)
+function byobReaderRead(reader, view, min, readIntoRequest) {
+  const stream = reader[kStream];
+  stream[kDisturbed] = true;
+  if (stream[kState] === "errored") {
+    readIntoRequest.error(stream[kStoredError]);
+  } else {
+    byteControllerPullInto(stream[kController], view, min, readIntoRequest);
+  }
+}
+
+// ReadableStreamBYOBReaderRelease(reader)
+function byobReaderRelease(reader) {
+  readerGenericRelease(reader);
+  byobReaderErrorReadIntoRequests(
+      reader, typeError("ReadableStreamBYOBReader was released"));
+}
+
 // Brand check: is this object a ReadableStream (or subclass) instance?
 function isReadableStream(object) {
   return object !== null &&
       typeof object === "object" &&
-      object[kState] !== undefined;
+      object[kDisturbed] !== undefined;
 }
 
 // SetUpReadableStreamDefaultReader(reader, stream)
@@ -708,12 +919,1067 @@ ReadableStreamDefaultReader.prototype.read = function () {
     defaultReaderRead(reader, readRequest);
   });
 };
+internalBinding.disturbStream = function (stream) {
+  if (isReadableStream(stream)) {
+    stream[kDisturbed] = true;
+  }
+};
+internalBinding.proxyStream = function (stream) {
+  const isBytes = isReadableByteStreamController(stream[kController]);
+  const reader = acquireReadableStreamDefaultReader(stream);
+  stream[kDisturbed] = true;
+  var proxyStream = null;
+  function pullAlgorithm() {
+    return new Promise(function (resolve) {
+      const readRequest = {
+        chunk: function (chunk) {
+          if (isBytes) {
+            byteControllerEnqueue(proxyStream[kController], chunk);
+          } else {
+            defaultControllerEnqueue(proxyStream[kController], chunk);
+          }
+          resolve(undefined);
+        },
+        close: function () {
+          if (isBytes) {
+            byteControllerClose(proxyStream[kController]);
+          } else {
+            defaultControllerClose(proxyStream[kController]);
+          }
+          resolve(undefined);
+        },
+        error: function (e) {
+          if (isBytes) {
+            byteControllerError(proxyStream[kController], e);
+          } else {
+            defaultControllerError(proxyStream[kController], e);
+          }
+          resolve(undefined);
+        },
+      };
+      defaultReaderRead(reader, readRequest);
+    });
+  }
+  function cancelAlgorithm(reason) {
+    return readableStreamCancel(stream, reason);
+  }
+  function startAlgorithm() {
+    return undefined;
+  }
+  proxyStream = isBytes
+      ? createReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm)
+      : createReadableStream(startAlgorithm, pullAlgorithm, cancelAlgorithm, 0);
+  reader[kClosedPromise].promise.then(
+      undefined,
+      function (r) {
+        if (isBytes) {
+          byteControllerError(proxyStream[kController], r);
+        } else {
+          defaultControllerError(proxyStream[kController], r);
+        }
+      });
+  return proxyStream;
+};
+internalBinding.openStreamPuller = function (stream) {
+  const reader = acquireReadableStreamDefaultReader(stream);
+  return {
+    pull: function (onChunk, onClose, onError) {
+      const readRequest = {
+        chunk: function (chunk) {
+          if (!(chunk instanceof Uint8ArrayCtor)) {
+            const msg = "Request body stream yielded a non-Uint8Array chunk.";
+            const err = typeError(msg);
+            readableStreamCancel(stream, err).then(
+                function () {
+                  onError(msg);
+                },
+                function () {
+                  onError(msg);
+                });
+            return;
+          }
+          onChunk(chunk);
+        },
+        close: function () {
+          onClose();
+        },
+        error: function (e) {
+          onError(e && e.message ? e.message : String(e));
+        },
+      };
+      defaultReaderRead(reader, readRequest);
+    },
+    cancel: function (reason) {
+      return readableStreamCancel(stream, reason);
+    },
+  };
+};
 
 ReadableStreamDefaultReader.prototype.releaseLock = function () {
   if (this[kStream] === undefined) {
     return;
   }
   defaultReaderRelease(this);
+};
+
+// ======================================================================
+// ReadableStreamBYOBReader
+// ======================================================================
+
+function isReadableStreamBYOBReader(object) {
+  return object !== null &&
+      typeof object === "object" &&
+      object[kReadIntoRequests] !== undefined;
+}
+
+// SetUpReadableStreamBYOBReader(reader, stream)
+function setUpReadableStreamBYOBReader(reader, stream) {
+  if (!isReadableStream(stream)) {
+    throw typeError(
+        "Failed to construct 'ReadableStreamBYOBReader': argument is not a ReadableStream.");
+  }
+  if (isReadableStreamLocked(stream)) {
+    throw typeError("Failed to construct 'ReadableStreamBYOBReader': " +
+        "stream is already locked to a different reader object.");
+  }
+  if (!isReadableByteStreamController(stream[kController])) {
+    throw typeError("Failed to construct 'ReadableStreamBYOBReader': " +
+        "cannot construct a BYOB reader for a non-byte stream.");
+  }
+  readerGenericInitialize(reader, stream);
+  reader[kReadIntoRequests] = [];
+}
+
+// AcquireReadableStreamBYOBReader(stream)
+function acquireReadableStreamBYOBReader(stream) {
+  const reader = Object.create(ReadableStreamBYOBReader.prototype);
+  setUpReadableStreamBYOBReader(reader, stream);
+  return reader;
+}
+
+function ReadableStreamBYOBReader(stream) {
+  const reader = Object.create(ReadableStreamBYOBReader.prototype);
+  setUpReadableStreamBYOBReader(reader, stream);
+  return reader;
+}
+
+Object.defineProperty(ReadableStreamBYOBReader.prototype, "closed", {
+  get: function () {
+    if (!isReadableStreamBYOBReader(this)) {
+      return Promise.reject(
+          typeError("ReadableStreamBYOBReader.closed getter called on invalid receiver."));
+    }
+    return this[kClosedPromise].promise;
+  },
+  enumerable: false,
+  configurable: true,
+});
+
+ReadableStreamBYOBReader.prototype.cancel = function (reason) {
+  if (!isReadableStreamBYOBReader(this)) {
+    return Promise.reject(
+        typeError("ReadableStreamBYOBReader.cancel called on invalid receiver."));
+  }
+  if (this[kStream] === undefined) {
+    return Promise.reject(
+        typeError("ReadableStreamBYOBReader.cancel can only be used on active readers"));
+  }
+  return readableStreamCancel(this[kStream], reason);
+};
+
+ReadableStreamBYOBReader.prototype.read = function (view, options) {
+  if (!isReadableStreamBYOBReader(this)) {
+    return Promise.reject(
+        typeError("ReadableStreamBYOBReader.read called on invalid receiver."));
+  }
+  if (!ArrayBuffer.isView(view)) {
+    return Promise.reject(
+        typeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': " +
+            "view must be an ArrayBufferView."));
+  }
+  var min = 1;
+  try {
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" && typeof options !== "function") {
+        throw typeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': " +
+            "options must be an object.");
+      }
+      var rawMin = options.min;
+      if (rawMin !== undefined) {
+        min = enforceRangeUnsignedLongLong(rawMin);
+      }
+    }
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  if (isDetachedBuffer(view.buffer)) {
+    return Promise.reject(typeError("Cannot read into a view with a detached ArrayBuffer."));
+  }
+  if (view.byteLength === 0) {
+    return Promise.reject(typeError("Cannot read into a zero-length view."));
+  }
+  if (bufferByteLength(view.buffer) === 0) {
+    return Promise.reject(typeError("Cannot read into a view with a zero-length ArrayBuffer."));
+  }
+  if (min === 0) {
+    return Promise.reject(typeError("ReadableStreamBYOBReader.read options.min must be > 0."));
+  }
+  const viewInfo = getViewTypeInfo(view);
+  if (!viewInfo.isDataView) {
+    if (min > view.length) {
+      return Promise.reject(
+          new RangeError("ReadableStreamBYOBReader.read options.min exceeds view.length."));
+    }
+  } else {
+    if (min > view.byteLength) {
+      return Promise.reject(
+          new RangeError("ReadableStreamBYOBReader.read options.min exceeds view.byteLength."));
+    }
+  }
+  if (this[kStream] === undefined) {
+    return Promise.reject(
+        typeError("ReadableStreamBYOBReader.read can only be used on active readers"));
+  }
+  const reader = this;
+  return new Promise(function (resolve, reject) {
+    const readIntoRequest = {
+      chunk: function (chunk) {
+        resolve({
+          value: chunk,
+          done: false,
+        });
+      },
+      close: function (chunk) {
+        resolve({
+          value: chunk,
+          done: true,
+        });
+      },
+      error: function (e) {
+        reject(e);
+      },
+    };
+    byobReaderRead(reader, view, min, readIntoRequest);
+  });
+};
+
+ReadableStreamBYOBReader.prototype.releaseLock = function () {
+  if (!isReadableStreamBYOBReader(this)) {
+    throw typeError("ReadableStreamBYOBReader.releaseLock called on invalid receiver.");
+  }
+  if (this[kStream] === undefined) {
+    return;
+  }
+  byobReaderRelease(this);
+};
+
+// ======================================================================
+// ReadableStreamBYOBRequest
+// ======================================================================
+
+function isReadableStreamBYOBRequest(object) {
+  return object !== null &&
+      typeof object === "object" &&
+      object[kIsByobRequest] === true;
+}
+
+function ReadableStreamBYOBRequest() {
+  throw typeError("ReadableStreamBYOBRequest instances cannot be created directly.");
+}
+
+Object.defineProperty(ReadableStreamBYOBRequest.prototype, "view", {
+  get: function () {
+    if (!isReadableStreamBYOBRequest(this)) {
+      throw typeError("ReadableStreamBYOBRequest.view getter called on invalid receiver.");
+    }
+    return this[kView];
+  },
+  enumerable: false,
+  configurable: true,
+});
+
+ReadableStreamBYOBRequest.prototype.respond = function (bytesWritten) {
+  if (!isReadableStreamBYOBRequest(this)) {
+    throw typeError("ReadableStreamBYOBRequest.respond called on invalid receiver.");
+  }
+  bytesWritten = enforceRangeUnsignedLongLong(bytesWritten);
+  if (this[kController] === undefined) {
+    throw typeError("ReadableStreamBYOBRequest is no longer active.");
+  }
+  if (isDetachedBuffer(this[kView].buffer)) {
+    throw typeError("ReadableStreamBYOBRequest view buffer is detached.");
+  }
+  byteControllerRespond(this[kController], bytesWritten);
+};
+
+ReadableStreamBYOBRequest.prototype.respondWithNewView = function (view) {
+  if (!isReadableStreamBYOBRequest(this)) {
+    throw typeError("ReadableStreamBYOBRequest.respondWithNewView called on invalid receiver.");
+  }
+  if (!ArrayBuffer.isView(view)) {
+    throw typeError("Failed to execute 'respondWithNewView' on 'ReadableStreamBYOBRequest': " +
+        "view must be an ArrayBufferView.");
+  }
+  if (this[kController] === undefined) {
+    throw typeError("ReadableStreamBYOBRequest is no longer active.");
+  }
+  if (isDetachedBuffer(view.buffer)) {
+    throw typeError("Cannot respond with a view whose ArrayBuffer is detached.");
+  }
+  byteControllerRespondWithNewView(this[kController], view);
+};
+
+// ======================================================================
+// ReadableByteStreamController
+// ======================================================================
+
+function isReadableByteStreamController(object) {
+  return object !== null &&
+      typeof object === "object" &&
+      object[kPendingPullIntos] !== undefined;
+}
+
+// ReadableByteStreamControllerInvalidateBYOBRequest(controller)
+function byteControllerInvalidateBYOBRequest(controller) {
+  if (controller[kByobRequest] === null) {
+    return;
+  }
+  controller[kByobRequest][kController] = undefined;
+  controller[kByobRequest][kView] = null;
+  controller[kByobRequest] = null;
+}
+
+// ReadableByteStreamControllerClearPendingPullIntos(controller)
+function byteControllerClearPendingPullIntos(controller) {
+  byteControllerInvalidateBYOBRequest(controller);
+  controller[kPendingPullIntos] = [];
+}
+
+// ReadableByteStreamControllerClearAlgorithms(controller)
+function byteControllerClearAlgorithms(controller) {
+  controller[kPullAlgorithm] = undefined;
+  controller[kCancelAlgorithm] = undefined;
+}
+
+// ReadableByteStreamControllerGetDesiredSize(controller)
+function byteControllerGetDesiredSize(controller) {
+  const state = controller[kStream][kState];
+  if (state === "errored") {
+    return null;
+  }
+  if (state === "closed") {
+    return 0;
+  }
+  return controller[kStrategyHighWaterMark] - controller[kQueueTotalSize];
+}
+
+// ReadableByteStreamControllerShouldCallPull(controller)
+function byteControllerShouldCallPull(controller) {
+  const stream = controller[kStream];
+  if (stream[kState] !== "readable") {
+    return false;
+  }
+  if (controller[kCloseRequested]) {
+    return false;
+  }
+  if (!controller[kStarted]) {
+    return false;
+  }
+  if (readableStreamHasDefaultReader(stream) && readableStreamGetNumReadRequests(stream) > 0) {
+    return true;
+  }
+  if (readableStreamHasBYOBReader(stream) && readableStreamGetNumReadIntoRequests(stream) > 0) {
+    return true;
+  }
+  const desiredSize = byteControllerGetDesiredSize(controller);
+  return desiredSize > 0;
+}
+
+// ReadableByteStreamControllerCallPullIfNeeded(controller)
+function byteControllerCallPullIfNeeded(controller) {
+  if (!byteControllerShouldCallPull(controller)) {
+    return;
+  }
+  if (controller[kPulling]) {
+    controller[kPullAgain] = true;
+    return;
+  }
+  controller[kPulling] = true;
+  const pullPromise = controller[kPullAlgorithm]();
+  pullPromise.then(
+      function () {
+        controller[kPulling] = false;
+        if (controller[kPullAgain]) {
+          controller[kPullAgain] = false;
+          byteControllerCallPullIfNeeded(controller);
+        }
+      },
+      function (e) {
+        byteControllerError(controller, e);
+      }
+  );
+}
+
+// ReadableByteStreamControllerError(controller, e)
+function byteControllerError(controller, e) {
+  const stream = controller[kStream];
+  if (stream[kState] !== "readable") {
+    return;
+  }
+  byteControllerClearPendingPullIntos(controller);
+  resetQueue(controller);
+  byteControllerClearAlgorithms(controller);
+  readableStreamError(stream, e);
+}
+
+// ReadableByteStreamControllerHandleQueueDrain(controller)
+function byteControllerHandleQueueDrain(controller) {
+  if (controller[kQueueTotalSize] === 0 && controller[kCloseRequested]) {
+    byteControllerClearAlgorithms(controller);
+    readableStreamClose(controller[kStream]);
+  } else {
+    byteControllerCallPullIfNeeded(controller);
+  }
+}
+
+// ReadableByteStreamControllerGetBYOBRequest(controller)
+function byteControllerGetBYOBRequest(controller) {
+  if (controller[kByobRequest] === null && controller[kPendingPullIntos].length > 0) {
+    const firstDescriptor = controller[kPendingPullIntos][0];
+    const view = new Uint8ArrayCtor(
+        firstDescriptor.buffer,
+        firstDescriptor.byteOffset + firstDescriptor.bytesFilled,
+        firstDescriptor.byteLength - firstDescriptor.bytesFilled);
+    const byobRequest = Object.create(ReadableStreamBYOBRequest.prototype);
+    byobRequest[kIsByobRequest] = true;
+    byobRequest[kController] = controller;
+    byobRequest[kView] = view;
+    controller[kByobRequest] = byobRequest;
+  }
+  return controller[kByobRequest];
+}
+
+// ReadableByteStreamControllerShiftPendingPullInto(controller)
+function byteControllerShiftPendingPullInto(controller) {
+  const descriptor = controller[kPendingPullIntos].shift();
+  return descriptor;
+}
+
+// ReadableByteStreamControllerEnqueueChunkToQueue(controller, buffer, byteOffset, byteLength)
+function byteControllerEnqueueChunkToQueue(controller, buffer, byteOffset, byteLength) {
+  controller[kQueue].push({
+    buffer: buffer,
+    byteOffset: byteOffset,
+    byteLength: byteLength,
+  });
+  controller[kQueueTotalSize] += byteLength;
+}
+
+// ReadableByteStreamControllerEnqueueClonedChunkToQueue(controller, buffer, byteOffset, byteLength)
+function byteControllerEnqueueClonedChunkToQueue(controller, buffer, byteOffset, byteLength) {
+  var clonedBuffer;
+  try {
+    clonedBuffer = cloneArrayBuffer(buffer, byteOffset, byteLength);
+  } catch (e) {
+    byteControllerError(controller, e);
+    throw e;
+  }
+  byteControllerEnqueueChunkToQueue(controller, clonedBuffer, 0, byteLength);
+}
+
+// ReadableByteStreamControllerEnqueueDetachedPullIntoToQueue(controller, pullIntoDescriptor)
+function byteControllerEnqueueDetachedPullIntoToQueue(controller, pullIntoDescriptor) {
+  if (pullIntoDescriptor.bytesFilled > 0) {
+    byteControllerEnqueueClonedChunkToQueue(
+        controller,
+        pullIntoDescriptor.buffer,
+        pullIntoDescriptor.byteOffset,
+        pullIntoDescriptor.bytesFilled);
+  }
+  byteControllerShiftPendingPullInto(controller);
+}
+
+// ReadableByteStreamControllerConvertPullIntoDescriptor(pullIntoDescriptor)
+function byteControllerConvertPullIntoDescriptor(pullIntoDescriptor) {
+  const bytesFilled = pullIntoDescriptor.bytesFilled;
+  const elementSize = pullIntoDescriptor.elementSize;
+  const buffer = transferArrayBuffer(pullIntoDescriptor.buffer);
+  const Ctor = pullIntoDescriptor.viewConstructor;
+  return new Ctor(buffer, pullIntoDescriptor.byteOffset, bytesFilled / elementSize);
+}
+
+// ReadableByteStreamControllerCommitPullIntoDescriptor(stream, pullIntoDescriptor)
+function byteControllerCommitPullIntoDescriptor(stream, pullIntoDescriptor) {
+  var done = false;
+  if (stream[kState] === "closed") {
+    done = true;
+  }
+  const filledView = byteControllerConvertPullIntoDescriptor(pullIntoDescriptor);
+  if (pullIntoDescriptor.readerType === "default") {
+    readableStreamFulfillReadRequest(stream, filledView, done);
+  } else {
+    readableStreamFulfillReadIntoRequest(stream, filledView, done);
+  }
+}
+
+// ReadableByteStreamControllerFillHeadPullIntoDescriptor(controller, size, pullIntoDescriptor)
+function byteControllerFillHeadPullIntoDescriptor(controller, size, pullIntoDescriptor) {
+  pullIntoDescriptor.bytesFilled += size;
+}
+
+// ReadableByteStreamControllerFillPullIntoDescriptorFromQueue(controller, pullIntoDescriptor)
+function byteControllerFillPullIntoDescriptorFromQueue(controller, pullIntoDescriptor) {
+  const maxBytesToCopy = Math.min(
+      controller[kQueueTotalSize],
+      pullIntoDescriptor.byteLength - pullIntoDescriptor.bytesFilled);
+  const maxBytesFilled = pullIntoDescriptor.bytesFilled + maxBytesToCopy;
+  var totalBytesToCopyRemaining = maxBytesToCopy;
+  var ready = false;
+  const remainderBytes = maxBytesFilled % pullIntoDescriptor.elementSize;
+  const maxAlignedBytes = maxBytesFilled - remainderBytes;
+  if (maxAlignedBytes >= pullIntoDescriptor.minimumFill) {
+    totalBytesToCopyRemaining = maxAlignedBytes - pullIntoDescriptor.bytesFilled;
+    ready = true;
+  }
+  const queue = controller[kQueue];
+  while (totalBytesToCopyRemaining > 0) {
+    const headOfQueue = queue[0];
+    const bytesToCopy = Math.min(totalBytesToCopyRemaining, headOfQueue.byteLength);
+    const destStart = pullIntoDescriptor.byteOffset + pullIntoDescriptor.bytesFilled;
+    const descriptorBuffer = pullIntoDescriptor.buffer;
+    const queueBuffer = headOfQueue.buffer;
+    const queueByteOffset = headOfQueue.byteOffset;
+    if (descriptorBuffer === queueBuffer ||
+        isDetachedBuffer(descriptorBuffer) ||
+        isDetachedBuffer(queueBuffer) ||
+        destStart + bytesToCopy > bufferByteLength(descriptorBuffer) ||
+        queueByteOffset + bytesToCopy > bufferByteLength(queueBuffer)) {
+      const err = typeError("Invalid buffer state while copying byte stream queue.");
+      byteControllerError(controller, err);
+      throw err;
+    }
+    copyDataBlockBytes(descriptorBuffer, destStart, queueBuffer, queueByteOffset, bytesToCopy);
+    if (headOfQueue.byteLength === bytesToCopy) {
+      queue.shift();
+    } else {
+      headOfQueue.byteOffset += bytesToCopy;
+      headOfQueue.byteLength -= bytesToCopy;
+    }
+    controller[kQueueTotalSize] -= bytesToCopy;
+    byteControllerFillHeadPullIntoDescriptor(controller, bytesToCopy, pullIntoDescriptor);
+    totalBytesToCopyRemaining -= bytesToCopy;
+  }
+  return ready;
+}
+
+// ReadableByteStreamControllerFillReadRequestFromQueue(controller, readRequest)
+function byteControllerFillReadRequestFromQueue(controller, readRequest) {
+  const entry = controller[kQueue].shift();
+  controller[kQueueTotalSize] -= entry.byteLength;
+  byteControllerHandleQueueDrain(controller);
+  const view = new Uint8ArrayCtor(entry.buffer, entry.byteOffset, entry.byteLength);
+  readRequest.chunk(view);
+}
+
+// ReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue(controller)
+function byteControllerProcessPullIntoDescriptorsUsingQueue(controller) {
+  const filledPullIntos = [];
+  while (controller[kPendingPullIntos].length > 0) {
+    if (controller[kQueueTotalSize] === 0) {
+      break;
+    }
+    const pullIntoDescriptor = controller[kPendingPullIntos][0];
+    if (byteControllerFillPullIntoDescriptorFromQueue(controller, pullIntoDescriptor)) {
+      byteControllerShiftPendingPullInto(controller);
+      filledPullIntos.push(pullIntoDescriptor);
+    }
+  }
+  return filledPullIntos;
+}
+
+// ReadableByteStreamControllerProcessReadRequestsUsingQueue(controller)
+function byteControllerProcessReadRequestsUsingQueue(controller) {
+  const reader = controller[kStream][kReader];
+  while (reader[kReadRequests].length > 0) {
+    if (controller[kQueueTotalSize] === 0) {
+      return;
+    }
+    const readRequest = reader[kReadRequests].shift();
+    byteControllerFillReadRequestFromQueue(controller, readRequest);
+  }
+}
+
+// ReadableByteStreamControllerClose(controller)
+function byteControllerClose(controller) {
+  const stream = controller[kStream];
+  if (controller[kCloseRequested] || stream[kState] !== "readable") {
+    return;
+  }
+  if (controller[kQueueTotalSize] > 0) {
+    controller[kCloseRequested] = true;
+    return;
+  }
+  if (controller[kPendingPullIntos].length > 0) {
+    const firstPendingPullInto = controller[kPendingPullIntos][0];
+    if (firstPendingPullInto.bytesFilled % firstPendingPullInto.elementSize !== 0) {
+      const e = typeError("Insufficient bytes to fill elements in the given buffer");
+      byteControllerError(controller, e);
+      throw e;
+    }
+  }
+  byteControllerClearAlgorithms(controller);
+  readableStreamClose(stream);
+}
+
+// ReadableByteStreamControllerEnqueue(controller, chunk)
+function byteControllerEnqueue(controller, chunk) {
+  const stream = controller[kStream];
+  if (controller[kCloseRequested] || stream[kState] !== "readable") {
+    return;
+  }
+  const buffer = chunk.buffer;
+  const byteOffset = chunk.byteOffset;
+  const byteLength = chunk.byteLength;
+  if (isDetachedBuffer(buffer)) {
+    throw typeError("Cannot enqueue a view with a detached ArrayBuffer.");
+  }
+  const transferredBuffer = transferArrayBuffer(buffer);
+  if (controller[kPendingPullIntos].length > 0) {
+    const firstPendingPullInto = controller[kPendingPullIntos][0];
+    if (isDetachedBuffer(firstPendingPullInto.buffer)) {
+      throw typeError("Cannot enqueue when pending BYOB request buffer is detached.");
+    }
+    byteControllerInvalidateBYOBRequest(controller);
+    firstPendingPullInto.buffer = transferArrayBuffer(firstPendingPullInto.buffer);
+    if (firstPendingPullInto.readerType === "none") {
+      byteControllerEnqueueDetachedPullIntoToQueue(controller, firstPendingPullInto);
+    }
+  }
+  if (readableStreamHasDefaultReader(stream)) {
+    byteControllerProcessReadRequestsUsingQueue(controller);
+    if (readableStreamGetNumReadRequests(stream) === 0) {
+      byteControllerEnqueueChunkToQueue(controller, transferredBuffer, byteOffset, byteLength);
+    } else {
+      if (controller[kPendingPullIntos].length > 0) {
+        byteControllerShiftPendingPullInto(controller);
+      }
+      const transferredView = new Uint8ArrayCtor(transferredBuffer, byteOffset, byteLength);
+      readableStreamFulfillReadRequest(stream, transferredView, false);
+    }
+  } else if (readableStreamHasBYOBReader(stream)) {
+    byteControllerEnqueueChunkToQueue(controller, transferredBuffer, byteOffset, byteLength);
+    const filledPullIntos = byteControllerProcessPullIntoDescriptorsUsingQueue(controller);
+    for (var i = 0; i < filledPullIntos.length; i++) {
+      byteControllerCommitPullIntoDescriptor(stream, filledPullIntos[i]);
+    }
+  } else {
+    byteControllerEnqueueChunkToQueue(controller, transferredBuffer, byteOffset, byteLength);
+  }
+  byteControllerCallPullIfNeeded(controller);
+}
+
+// ReadableByteStreamControllerPullInto(controller, view, min, readIntoRequest)
+function byteControllerPullInto(controller, view, min, readIntoRequest) {
+  const stream = controller[kStream];
+  const viewInfo = getViewTypeInfo(view);
+  const elementSize = viewInfo.elementSize;
+  const ctor = viewInfo.ctor;
+  const minimumFill = min * elementSize;
+  const byteOffset = view.byteOffset;
+  const byteLength = view.byteLength;
+  var buffer;
+  try {
+    buffer = transferArrayBuffer(view.buffer);
+  } catch (e) {
+    readIntoRequest.error(e);
+    return;
+  }
+  const pullIntoDescriptor = {
+    buffer: buffer,
+    bufferByteLength: bufferByteLength(buffer),
+    byteOffset: byteOffset,
+    byteLength: byteLength,
+    bytesFilled: 0,
+    minimumFill: minimumFill,
+    elementSize: elementSize,
+    viewConstructor: ctor,
+    readerType: "byob",
+  };
+  if (controller[kPendingPullIntos].length > 0) {
+    controller[kPendingPullIntos].push(pullIntoDescriptor);
+    readableStreamAddReadIntoRequest(stream, readIntoRequest);
+    return;
+  }
+  if (stream[kState] === "closed") {
+    const emptyView = new ctor(pullIntoDescriptor.buffer, pullIntoDescriptor.byteOffset, 0);
+    readIntoRequest.close(emptyView);
+    return;
+  }
+  if (controller[kQueueTotalSize] > 0) {
+    if (byteControllerFillPullIntoDescriptorFromQueue(controller, pullIntoDescriptor)) {
+      const filledView = byteControllerConvertPullIntoDescriptor(pullIntoDescriptor);
+      byteControllerHandleQueueDrain(controller);
+      readIntoRequest.chunk(filledView);
+      return;
+    }
+    if (controller[kCloseRequested]) {
+      const e = typeError("Insufficient bytes to fill elements in the given buffer");
+      byteControllerError(controller, e);
+      readIntoRequest.error(e);
+      return;
+    }
+  }
+  controller[kPendingPullIntos].push(pullIntoDescriptor);
+  readableStreamAddReadIntoRequest(stream, readIntoRequest);
+  byteControllerCallPullIfNeeded(controller);
+}
+
+// ReadableByteStreamControllerRespondInClosedState(controller, firstDescriptor)
+function byteControllerRespondInClosedState(controller, firstDescriptor) {
+  if (firstDescriptor.readerType === "none") {
+    byteControllerShiftPendingPullInto(controller);
+  }
+  const stream = controller[kStream];
+  if (readableStreamHasBYOBReader(stream)) {
+    const filledPullIntos = [];
+    while (filledPullIntos.length < readableStreamGetNumReadIntoRequests(stream)) {
+      const pullIntoDescriptor = byteControllerShiftPendingPullInto(controller);
+      filledPullIntos.push(pullIntoDescriptor);
+    }
+    for (var i = 0; i < filledPullIntos.length; i++) {
+      byteControllerCommitPullIntoDescriptor(stream, filledPullIntos[i]);
+    }
+  }
+}
+
+// ReadableByteStreamControllerRespondInReadableState(controller, bytesWritten, pullIntoDescriptor)
+function byteControllerRespondInReadableState(controller, bytesWritten, pullIntoDescriptor) {
+  byteControllerFillHeadPullIntoDescriptor(controller, bytesWritten, pullIntoDescriptor);
+  if (pullIntoDescriptor.readerType === "none") {
+    byteControllerEnqueueDetachedPullIntoToQueue(controller, pullIntoDescriptor);
+    const filledPullIntos = byteControllerProcessPullIntoDescriptorsUsingQueue(controller);
+    for (var i = 0; i < filledPullIntos.length; i++) {
+      byteControllerCommitPullIntoDescriptor(controller[kStream], filledPullIntos[i]);
+    }
+    return;
+  }
+  if (pullIntoDescriptor.bytesFilled < pullIntoDescriptor.minimumFill) {
+    return;
+  }
+  byteControllerShiftPendingPullInto(controller);
+  const remainderSize = pullIntoDescriptor.bytesFilled % pullIntoDescriptor.elementSize;
+  if (remainderSize > 0) {
+    const end = pullIntoDescriptor.byteOffset + pullIntoDescriptor.bytesFilled;
+    byteControllerEnqueueClonedChunkToQueue(
+        controller, pullIntoDescriptor.buffer, end - remainderSize, remainderSize);
+  }
+  pullIntoDescriptor.bytesFilled -= remainderSize;
+  const filledPullIntos = byteControllerProcessPullIntoDescriptorsUsingQueue(controller);
+  byteControllerCommitPullIntoDescriptor(controller[kStream], pullIntoDescriptor);
+  for (var j = 0; j < filledPullIntos.length; j++) {
+    byteControllerCommitPullIntoDescriptor(controller[kStream], filledPullIntos[j]);
+  }
+}
+
+// ReadableByteStreamControllerRespondInternal(controller, bytesWritten)
+function byteControllerRespondInternal(controller, bytesWritten) {
+  const firstDescriptor = controller[kPendingPullIntos][0];
+  byteControllerInvalidateBYOBRequest(controller);
+  const state = controller[kStream][kState];
+  if (state === "closed") {
+    byteControllerRespondInClosedState(controller, firstDescriptor);
+  } else {
+    byteControllerRespondInReadableState(controller, bytesWritten, firstDescriptor);
+  }
+  byteControllerCallPullIfNeeded(controller);
+}
+
+// ReadableByteStreamControllerRespond(controller, bytesWritten)
+function byteControllerRespond(controller, bytesWritten) {
+  const firstDescriptor = controller[kPendingPullIntos][0];
+  const state = controller[kStream][kState];
+  if (state === "closed") {
+    if (bytesWritten !== 0) {
+      throw typeError("bytesWritten must be 0 when responding to a closed stream.");
+    }
+  } else {
+    if (bytesWritten === 0) {
+      throw typeError("bytesWritten must be > 0 when responding to a readable stream.");
+    }
+    if (firstDescriptor.bytesFilled + bytesWritten > firstDescriptor.byteLength) {
+      throw new RangeError("bytesWritten exceeds remaining buffer capacity.");
+    }
+  }
+  firstDescriptor.buffer = transferArrayBuffer(firstDescriptor.buffer);
+  byteControllerRespondInternal(controller, bytesWritten);
+}
+
+// ReadableByteStreamControllerRespondWithNewView(controller, view)
+function byteControllerRespondWithNewView(controller, view) {
+  const firstDescriptor = controller[kPendingPullIntos][0];
+  const state = controller[kStream][kState];
+  if (state === "closed") {
+    if (view.byteLength !== 0) {
+      throw typeError("view.byteLength must be 0 when responding to a closed stream.");
+    }
+  } else {
+    if (view.byteLength === 0) {
+      throw typeError("view.byteLength must be > 0 when responding to a readable stream.");
+    }
+  }
+  if (firstDescriptor.byteOffset + firstDescriptor.bytesFilled !== view.byteOffset) {
+    throw new RangeError("view.byteOffset does not match expected offset.");
+  }
+  if (firstDescriptor.bufferByteLength !== bufferByteLength(view.buffer)) {
+    throw new RangeError("view.buffer.byteLength does not match original buffer length.");
+  }
+  if (firstDescriptor.bytesFilled + view.byteLength > firstDescriptor.byteLength) {
+    throw new RangeError("view.byteLength exceeds remaining buffer capacity.");
+  }
+  const viewByteLength = view.byteLength;
+  firstDescriptor.buffer = transferArrayBuffer(view.buffer);
+  byteControllerRespondInternal(controller, viewByteLength);
+}
+
+// [[CancelSteps]](reason)
+function byteControllerCancelSteps(controller, reason) {
+  byteControllerClearPendingPullIntos(controller);
+  resetQueue(controller);
+  const result = controller[kCancelAlgorithm](reason);
+  byteControllerClearAlgorithms(controller);
+  return result;
+}
+
+// [[PullSteps]](readRequest)
+function byteControllerPullSteps(controller, readRequest) {
+  const stream = controller[kStream];
+  if (controller[kQueueTotalSize] > 0) {
+    byteControllerFillReadRequestFromQueue(controller, readRequest);
+    return;
+  }
+  const autoAllocateChunkSize = controller[kAutoAllocateChunkSize];
+  if (autoAllocateChunkSize !== undefined) {
+    var buffer;
+    try {
+      buffer = new ArrayBufferCtor(autoAllocateChunkSize);
+    } catch (e) {
+      readRequest.error(e);
+      return;
+    }
+    const pullIntoDescriptor = {
+      buffer: buffer,
+      bufferByteLength: autoAllocateChunkSize,
+      byteOffset: 0,
+      byteLength: autoAllocateChunkSize,
+      bytesFilled: 0,
+      minimumFill: 1,
+      elementSize: 1,
+      viewConstructor: Uint8ArrayCtor,
+      readerType: "default",
+    };
+    controller[kPendingPullIntos].push(pullIntoDescriptor);
+  }
+  readableStreamAddReadRequest(stream, readRequest);
+  byteControllerCallPullIfNeeded(controller);
+}
+
+// [[ReleaseSteps]]()
+function byteControllerReleaseSteps(controller) {
+  if (controller[kPendingPullIntos].length > 0) {
+    const firstPendingPullInto = controller[kPendingPullIntos][0];
+    firstPendingPullInto.readerType = "none";
+    controller[kPendingPullIntos] = [firstPendingPullInto];
+  }
+}
+
+// SetUpReadableByteStreamController(stream, controller, startAlgorithm,
+// pullAlgorithm, cancelAlgorithm, highWaterMark, autoAllocateChunkSize)
+function setUpReadableByteStreamController(
+    stream,
+    controller,
+    startAlgorithm,
+    pullAlgorithm,
+    cancelAlgorithm,
+    highWaterMark,
+    autoAllocateChunkSize
+) {
+  controller[kStream] = stream;
+  controller[kPullAgain] = false;
+  controller[kPulling] = false;
+  controller[kByobRequest] = null;
+  resetQueue(controller);
+  controller[kCloseRequested] = false;
+  controller[kStarted] = false;
+  controller[kStrategyHighWaterMark] = highWaterMark;
+  controller[kPullAlgorithm] = pullAlgorithm;
+  controller[kCancelAlgorithm] = cancelAlgorithm;
+  controller[kAutoAllocateChunkSize] = autoAllocateChunkSize;
+  controller[kPendingPullIntos] = [];
+  stream[kController] = controller;
+  const startResult = startAlgorithm(); // may throw
+  const startPromise = Promise.resolve(startResult);
+  startPromise.then(
+      function () {
+        controller[kStarted] = true;
+        byteControllerCallPullIfNeeded(controller);
+      },
+      function (r) {
+        byteControllerError(controller, r);
+      }
+  );
+}
+
+// SetUpReadableByteStreamControllerFromUnderlyingSource(stream,
+// underlyingSource, startFn, pullFn, cancelFn, autoAllocateChunkSize, highWaterMark)
+function setUpReadableByteStreamControllerFromUnderlyingSource(
+    stream,
+    underlyingSource,
+    startFn,
+    pullFn,
+    cancelFn,
+    autoAllocateChunkSize,
+    highWaterMark
+) {
+  const controller = Object.create(ReadableByteStreamController.prototype);
+  var startAlgorithm = function () {
+    return undefined;
+  };
+  var pullAlgorithm = function () {
+    return Promise.resolve(undefined);
+  };
+  var cancelAlgorithm = function () {
+    return Promise.resolve(undefined);
+  };
+  if (startFn !== undefined) {
+    startAlgorithm = function () {
+      return startFn.call(underlyingSource, controller); // may throw
+    };
+  }
+  if (pullFn !== undefined) {
+    pullAlgorithm = function () {
+      try {
+        return Promise.resolve(pullFn.call(underlyingSource, controller));
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    };
+  }
+  if (cancelFn !== undefined) {
+    cancelAlgorithm = function (reason) {
+      try {
+        return Promise.resolve(cancelFn.call(underlyingSource, reason));
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    };
+  }
+  if (autoAllocateChunkSize === 0) {
+    throw typeError("autoAllocateChunkSize must be > 0.");
+  }
+  setUpReadableByteStreamController(
+      stream,
+      controller,
+      startAlgorithm,
+      pullAlgorithm,
+      cancelAlgorithm,
+      highWaterMark,
+      autoAllocateChunkSize);
+}
+
+// CreateReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm)
+function createReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm) {
+  const stream = Object.create(ReadableStream.prototype);
+  initializeReadableStream(stream);
+  const controller = Object.create(ReadableByteStreamController.prototype);
+  setUpReadableByteStreamController(
+      stream, controller, startAlgorithm, pullAlgorithm, cancelAlgorithm, 0, undefined);
+  return stream;
+}
+
+function ReadableByteStreamController() {
+  throw typeError("ReadableByteStreamController instances cannot be created directly.");
+}
+
+Object.defineProperty(ReadableByteStreamController.prototype, "byobRequest", {
+  get: function () {
+    if (!isReadableByteStreamController(this)) {
+      throw typeError("ReadableByteStreamController.byobRequest getter called on invalid receiver.");
+    }
+    return byteControllerGetBYOBRequest(this);
+  },
+  enumerable: false,
+  configurable: true,
+});
+
+Object.defineProperty(ReadableByteStreamController.prototype, "desiredSize", {
+  get: function () {
+    if (!isReadableByteStreamController(this)) {
+      throw typeError("ReadableByteStreamController.desiredSize getter called on invalid receiver.");
+    }
+    return byteControllerGetDesiredSize(this);
+  },
+  enumerable: false,
+  configurable: true,
+});
+
+ReadableByteStreamController.prototype.close = function () {
+  if (!isReadableByteStreamController(this)) {
+    throw typeError("ReadableByteStreamController.close called on invalid receiver.");
+  }
+  if (this[kCloseRequested]) {
+    throw typeError("ReadableByteStreamController.close called after close was already requested.");
+  }
+  if (this[kStream][kState] !== "readable") {
+    throw typeError(
+        "ReadableByteStreamController.close can only be used when not closed or errored");
+  }
+  byteControllerClose(this);
+};
+
+ReadableByteStreamController.prototype.enqueue = function (chunk) {
+  if (!isReadableByteStreamController(this)) {
+    throw typeError("ReadableByteStreamController.enqueue called on invalid receiver.");
+  }
+  if (!ArrayBuffer.isView(chunk)) {
+    throw typeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': " +
+        "chunk must be an ArrayBufferView.");
+  }
+  if (isDetachedBuffer(chunk.buffer)) {
+    throw typeError("Cannot enqueue a view with a detached ArrayBuffer.");
+  }
+  if (chunk.byteLength === 0) {
+    throw typeError("Cannot enqueue a zero-length chunk.");
+  }
+  if (bufferByteLength(chunk.buffer) === 0) {
+    throw typeError("Cannot enqueue a chunk backed by a zero-length ArrayBuffer.");
+  }
+  if (this[kCloseRequested]) {
+    throw typeError("ReadableByteStreamController.enqueue called after close was requested.");
+  }
+  if (this[kStream][kState] !== "readable") {
+    throw typeError(
+        "ReadableByteStreamController.enqueue can only be used when not closed or errored");
+  }
+  byteControllerEnqueue(this, chunk);
+};
+
+ReadableByteStreamController.prototype.error = function (e) {
+  if (!isReadableByteStreamController(this)) {
+    throw typeError("ReadableByteStreamController.error called on invalid receiver.");
+  }
+  byteControllerError(this, e);
+};
+
+ReadableByteStreamController.prototype[kCancelSteps] = function (reason) {
+  return byteControllerCancelSteps(this, reason);
+};
+
+ReadableByteStreamController.prototype[kPullSteps] = function (readRequest) {
+  byteControllerPullSteps(this, readRequest);
+};
+
+ReadableByteStreamController.prototype[kReleaseSteps] = function () {
+  byteControllerReleaseSteps(this);
 };
 
 // ======================================================================
@@ -854,6 +2120,7 @@ function ReadableStream(underlyingSource, strategy) {
   var startFn;
   var pullFn;
   var cancelFn;
+  var autoAllocateChunkSize;
   if (underlyingSource !== null) {
     sourceType = underlyingSource.type; // may throw
     if (sourceType !== undefined) {
@@ -862,6 +2129,10 @@ function ReadableStream(underlyingSource, strategy) {
     startFn = underlyingSource.start; // may throw
     pullFn = underlyingSource.pull; // may throw
     cancelFn = underlyingSource.cancel; // may throw
+    autoAllocateChunkSize = underlyingSource.autoAllocateChunkSize; // may throw
+    if (autoAllocateChunkSize !== undefined) {
+      autoAllocateChunkSize = enforceRangeUnsignedLongLong(autoAllocateChunkSize);
+    }
   }
   if (startFn !== undefined && typeof startFn !== "function") {
     throw typeError("Failed to convert argument 'start' of 'UnderlyingSource': " +
@@ -879,11 +2150,31 @@ function ReadableStream(underlyingSource, strategy) {
   // InitializeReadableStream
   initializeReadableStream(this);
 
-  // The underlying source's type member (if present) must be "bytes".
-  if (sourceType !== undefined) {
-    if (sourceType === "bytes") {
-      throw new RangeError("Readable byte streams are not implemented yet");
+  if (sourceType === "bytes") {
+    if (sizeValue !== undefined) {
+      throw new RangeError("The strategy size function is not allowed for byte streams.");
     }
+    var byteHighWaterMark;
+    if (highWaterMarkValue === undefined) {
+      byteHighWaterMark = 0;
+    } else {
+      if (highWaterMarkValue !== highWaterMarkValue || highWaterMarkValue < 0) {
+        throw new RangeError("Invalid high water mark: " + highWaterMarkValue);
+      }
+      byteHighWaterMark = highWaterMarkValue;
+    }
+    setUpReadableByteStreamControllerFromUnderlyingSource(
+        this,
+        underlyingSource,
+        startFn,
+        pullFn,
+        cancelFn,
+        autoAllocateChunkSize,
+        byteHighWaterMark);
+    return;
+  }
+
+  if (sourceType !== undefined) {
     throw typeError("Invalid readable stream type: '" + sourceType + "'");
   }
 
@@ -939,7 +2230,7 @@ ReadableStream.prototype.getReader = function (options) {
     if (mode !== undefined) {
       mode = String(mode); // may throw
       if (mode === "byob") {
-        throw typeError("BYOB readers are not implemented yet");
+        return acquireReadableStreamBYOBReader(this);
       }
       throw typeError("Invalid reader mode: '" + mode + "'");
     }
@@ -948,6 +2239,12 @@ ReadableStream.prototype.getReader = function (options) {
 };
 
 ReadableStream.prototype.tee = function () {
+  if (!isReadableStream(this)) {
+    throw typeError("ReadableStream.prototype.tee can only be used on a ReadableStream.");
+  }
+  if (isReadableByteStreamController(this[kController])) {
+    return readableByteStreamTee(this);
+  }
   return readableStreamDefaultTee(this, false);
 };
 
@@ -2456,7 +3753,29 @@ function readableStreamDefaultTee(stream, cloneForBranch2) {
         queueMicrotask(function () {
           readAgain = false;
           const chunk1 = chunk;
-          const chunk2 = chunk;
+          var chunk2 = chunk;
+          if (!canceled2 && cloneForBranch2) {
+            try {
+              if (typeof globalThis.structuredClone === "function") {
+                chunk2 = globalThis.structuredClone(chunk2);
+              } else if (chunk2 instanceof ArrayBufferCtor) {
+                chunk2 = cloneArrayBuffer(chunk2, 0, bufferByteLength(chunk2));
+              } else if (ArrayBuffer.isView(chunk2)) {
+                const info = getViewTypeInfo(chunk2);
+                const clonedBuf = cloneArrayBuffer(
+                    chunk2.buffer, 0, bufferByteLength(chunk2.buffer));
+                chunk2 = info.isDataView
+                    ? new DataViewCtor(clonedBuf, chunk2.byteOffset, chunk2.byteLength)
+                    : new info.ctor(
+                          clonedBuf, chunk2.byteOffset, chunk2.byteLength / info.elementSize);
+              }
+            } catch (e) {
+              defaultControllerError(branch1[kController], e);
+              defaultControllerError(branch2[kController], e);
+              cancelResolve(readableStreamCancel(stream, e));
+              return;
+            }
+          }
           if (!canceled1) {
             defaultControllerEnqueue(branch1[kController], chunk1);
           }
@@ -2528,6 +3847,231 @@ function readableStreamDefaultTee(stream, cloneForBranch2) {
       }
   );
 
+  return [branch1, branch2];
+}
+
+// ReadableByteStreamTee(stream)
+function readableByteStreamTee(stream) {
+  var reader = acquireReadableStreamDefaultReader(stream);
+  var reading = false;
+  var readAgainForBranch1 = false;
+  var readAgainForBranch2 = false;
+  var canceled1 = false;
+  var canceled2 = false;
+  var reason1 = undefined;
+  var reason2 = undefined;
+  var branch1 = undefined;
+  var branch2 = undefined;
+  var cancelResolve;
+  var cancelPromise = new Promise(function (resolve) {
+    cancelResolve = resolve;
+  });
+
+  function forwardReaderError(thisReader) {
+    thisReader[kClosedPromise].promise.then(
+        undefined,
+        function (r) {
+          if (thisReader !== reader) {
+            return;
+          }
+          byteControllerError(branch1[kController], r);
+          byteControllerError(branch2[kController], r);
+          if (!canceled1 || !canceled2) {
+            cancelResolve(undefined);
+          }
+        }
+    );
+  }
+
+  function pullWithDefaultReader() {
+    if (isReadableStreamBYOBReader(reader)) {
+      byobReaderRelease(reader);
+      reader = acquireReadableStreamDefaultReader(stream);
+      forwardReaderError(reader);
+    }
+    const readRequest = {
+      chunk: function (chunk) {
+        queueMicrotask(function () {
+          readAgainForBranch1 = false;
+          readAgainForBranch2 = false;
+          const chunk1 = chunk;
+          var chunk2 = chunk;
+          if (!canceled1 && !canceled2) {
+            try {
+              chunk2 = cloneAsUint8Array(chunk);
+            } catch (e) {
+              byteControllerError(branch1[kController], e);
+              byteControllerError(branch2[kController], e);
+              cancelResolve(readableStreamCancel(stream, e));
+              return;
+            }
+          }
+          if (!canceled1) {
+            byteControllerEnqueue(branch1[kController], chunk1);
+          }
+          if (!canceled2) {
+            byteControllerEnqueue(branch2[kController], chunk2);
+          }
+          reading = false;
+          if (readAgainForBranch1) {
+            pull1Algorithm();
+          } else if (readAgainForBranch2) {
+            pull2Algorithm();
+          }
+        });
+      },
+      close: function () {
+        reading = false;
+        if (!canceled1) {
+          byteControllerClose(branch1[kController]);
+        }
+        if (!canceled2) {
+          byteControllerClose(branch2[kController]);
+        }
+        if (branch1[kController][kPendingPullIntos].length > 0) {
+          byteControllerRespond(branch1[kController], 0);
+        }
+        if (branch2[kController][kPendingPullIntos].length > 0) {
+          byteControllerRespond(branch2[kController], 0);
+        }
+        if (!canceled1 || !canceled2) {
+          cancelResolve(undefined);
+        }
+      },
+      error: function () {
+        reading = false;
+      },
+    };
+    defaultReaderRead(reader, readRequest);
+  }
+
+  function pullWithBYOBReader(view, forBranch2) {
+    if (!isReadableStreamBYOBReader(reader)) {
+      defaultReaderRelease(reader);
+      reader = acquireReadableStreamBYOBReader(stream);
+      forwardReaderError(reader);
+    }
+    const byobBranch = forBranch2 ? branch2 : branch1;
+    const otherBranch = forBranch2 ? branch1 : branch2;
+    const readIntoRequest = {
+      chunk: function (chunk) {
+        queueMicrotask(function () {
+          readAgainForBranch1 = false;
+          readAgainForBranch2 = false;
+          const byobCanceled = forBranch2 ? canceled2 : canceled1;
+          const otherCanceled = forBranch2 ? canceled1 : canceled2;
+          if (!otherCanceled) {
+            var clonedChunk;
+            try {
+              clonedChunk = cloneAsUint8Array(chunk);
+            } catch (e) {
+              byteControllerError(byobBranch[kController], e);
+              byteControllerError(otherBranch[kController], e);
+              cancelResolve(readableStreamCancel(stream, e));
+              return;
+            }
+            if (!byobCanceled) {
+              byteControllerRespondWithNewView(byobBranch[kController], chunk);
+            }
+            byteControllerEnqueue(otherBranch[kController], clonedChunk);
+          } else if (!byobCanceled) {
+            byteControllerRespondWithNewView(byobBranch[kController], chunk);
+          }
+          reading = false;
+          if (readAgainForBranch1) {
+            pull1Algorithm();
+          } else if (readAgainForBranch2) {
+            pull2Algorithm();
+          }
+        });
+      },
+      close: function (chunk) {
+        reading = false;
+        const byobCanceled = forBranch2 ? canceled2 : canceled1;
+        const otherCanceled = forBranch2 ? canceled1 : canceled2;
+        if (!byobCanceled) {
+          byteControllerClose(byobBranch[kController]);
+        }
+        if (!otherCanceled) {
+          byteControllerClose(otherBranch[kController]);
+        }
+        if (chunk !== undefined) {
+          if (!byobCanceled) {
+            byteControllerRespondWithNewView(byobBranch[kController], chunk);
+          }
+          if (!otherCanceled && otherBranch[kController][kPendingPullIntos].length > 0) {
+            byteControllerRespond(otherBranch[kController], 0);
+          }
+        }
+        if (!byobCanceled || !otherCanceled) {
+          cancelResolve(undefined);
+        }
+      },
+      error: function () {
+        reading = false;
+      },
+    };
+    byobReaderRead(reader, view, 1, readIntoRequest);
+  }
+
+  function pull1Algorithm() {
+    if (reading) {
+      readAgainForBranch1 = true;
+      return Promise.resolve(undefined);
+    }
+    reading = true;
+    const byobRequest = byteControllerGetBYOBRequest(branch1[kController]);
+    if (byobRequest === null) {
+      pullWithDefaultReader();
+    } else {
+      pullWithBYOBReader(byobRequest[kView], false);
+    }
+    return Promise.resolve(undefined);
+  }
+
+  function pull2Algorithm() {
+    if (reading) {
+      readAgainForBranch2 = true;
+      return Promise.resolve(undefined);
+    }
+    reading = true;
+    const byobRequest = byteControllerGetBYOBRequest(branch2[kController]);
+    if (byobRequest === null) {
+      pullWithDefaultReader();
+    } else {
+      pullWithBYOBReader(byobRequest[kView], true);
+    }
+    return Promise.resolve(undefined);
+  }
+
+  function cancel1Algorithm(reason) {
+    canceled1 = true;
+    reason1 = reason;
+    if (canceled2) {
+      const compositeReason = [reason1, reason2];
+      const cancelResult = readableStreamCancel(stream, compositeReason);
+      cancelResolve(cancelResult);
+    }
+    return cancelPromise;
+  }
+
+  function cancel2Algorithm(reason) {
+    canceled2 = true;
+    reason2 = reason;
+    if (canceled1) {
+      const compositeReason = [reason1, reason2];
+      const cancelResult = readableStreamCancel(stream, compositeReason);
+      cancelResolve(cancelResult);
+    }
+    return cancelPromise;
+  }
+
+  var startAlgorithm = function () {
+    return undefined;
+  };
+  branch1 = createReadableByteStream(startAlgorithm, pull1Algorithm, cancel1Algorithm);
+  branch2 = createReadableByteStream(startAlgorithm, pull2Algorithm, cancel2Algorithm);
+  forwardReaderError(reader);
   return [branch1, branch2];
 }
 
@@ -3178,7 +4722,10 @@ function readableStreamFromIterable(asyncIterable) {
 
 exports.ReadableStream = ReadableStream;
 exports.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+exports.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
 exports.ReadableStreamDefaultController = ReadableStreamDefaultController;
+exports.ReadableByteStreamController = ReadableByteStreamController;
+exports.ReadableStreamBYOBRequest = ReadableStreamBYOBRequest;
 exports.WritableStream = WritableStream;
 exports.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
 exports.WritableStreamDefaultController = WritableStreamDefaultController;
@@ -3186,3 +4733,56 @@ exports.TransformStream = TransformStream;
 exports.TransformStreamDefaultController = TransformStreamDefaultController;
 exports.CountQueuingStrategy = CountQueuingStrategy;
 exports.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
+
+internalBinding.isReadableStream = isReadableStream;
+internalBinding.isReadableStreamDisturbed = function (stream) {
+  return isReadableStream(stream) && stream[kDisturbed] === true;
+};
+internalBinding.tee = function (stream, cloneForBranch2) {
+  if (isReadableByteStreamController(stream[kController])) {
+    return readableByteStreamTee(stream);
+  }
+  return readableStreamDefaultTee(stream, !!cloneForBranch2);
+};
+internalBinding.readAllBytes = function (stream, onSuccess, onError) {
+  var reader;
+  try {
+    reader = acquireReadableStreamDefaultReader(stream);
+  } catch (e) {
+    onError(e);
+    return;
+  }
+  const chunks = [];
+  var totalLength = 0;
+  const readRequest = {
+    chunk: function (chunk) {
+      if (!(chunk instanceof Uint8ArrayCtor)) {
+        const err = typeError("Body stream yielded a non-Uint8Array chunk.");
+        readableStreamCancel(stream, err).then(
+            function () {
+              onError(err);
+            },
+            function () {
+              onError(err);
+            });
+        return;
+      }
+      chunks.push(chunk);
+      totalLength += chunk.byteLength;
+      defaultReaderRead(reader, readRequest);
+    },
+    close: function () {
+      const merged = new Uint8ArrayCtor(totalLength);
+      var offset = 0;
+      for (var i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], offset);
+        offset += chunks[i].byteLength;
+      }
+      onSuccess(merged);
+    },
+    error: function (e) {
+      onError(e);
+    },
+  };
+  defaultReaderRead(reader, readRequest);
+};

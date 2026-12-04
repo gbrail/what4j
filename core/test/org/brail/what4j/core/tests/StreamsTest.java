@@ -12,7 +12,8 @@ import org.brail.what4j.testrunner.WPTTestLauncher;
       // Not implemented yet.
       // Needs the WebIDL test harness, which is not wired up yet.
       "idlharness.any.js",
-      "readable-byte-streams/",
+      // Uses WebAssembly.Memory, which Rhino does not implement.
+      "readable-byte-streams/non-transferable-buffers.any.js",
       "transferable/",
       // Tentative spec.
       "owning-type",
@@ -20,18 +21,12 @@ import org.brail.what4j.testrunner.WPTTestLauncher;
       // the pinned Rhino build cannot parse.
       "async-iterator.any.js",
       "from.any.js",
-      // One test needs readable byte streams (type: "bytes"), which are
-      // not implemented yet.
-      "readable-streams/crashtests/garbage-collection.any.js",
       // Asserts that pipeTo() defers the write algorithm by at least a
       // microtask, which the current spec does not require (see
       // whatwg/streams#1243). A spec-faithful transcription calls
       // write() synchronously from enqueue(), so it fails; the
       // standard's own reference implementation excludes it too.
       "piping/general-addition.any.js",
-      // One test needs readable byte streams (type: "bytes"), which are
-      // not implemented yet.
-      "piping/abort.any.js",
       // The tee() and pipeTo() subtests that patch
       // Promise.prototype.then require internal promise chaining to
       // bypass the JS-visible then method. The standard's reference

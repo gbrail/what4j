@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.BiConsumer;
 
+import org.brail.what4j.EventLoop;
 import org.jsoup.Jsoup;
 import org.mozilla.javascript.Callable;
 import org.mozilla.javascript.Context;
@@ -28,7 +29,9 @@ public class WPTTestLauncher {
   private static final String PRE_HARNESS_SCRIPT =
       """
   var self = globalThis;
-  var location = { search: "" };
+  if (typeof location === "undefined") {
+    var location = { search: "" };
+  }
   """;
 
   private static final String POST_HARNESS_SCRIPT =
@@ -88,6 +91,7 @@ public class WPTTestLauncher {
         });
     // Tools used by the test framework to hook into our stuff
     TestUtils.init(cx, scope);
+    cx.evaluateString(scope, PRE_HARNESS_SCRIPT, "pre_harness.js", 1, null);
     scope.put("__testDefer", scope, new LambdaFunction(scope, "defer", 1, WPTTestLauncher::defer));
     // V8/SpiderMonkey-style manual GC trigger hook (wpt/common/gc.js).
     scope.put("gc", scope, new LambdaFunction(scope, "gc", 0, WPTTestLauncher::gc));
@@ -132,11 +136,11 @@ public class WPTTestLauncher {
     var tracker = new ResultTracker();
     // Run each test suite in a separate scope to prevent cross-contamination.
     var scope = initializeScope(cx, tracker);
-    var timers = new MinimalTimers();
+    var eventLoop = EventLoop.getOrCreate(scope);
+    var timers = new MinimalTimers(eventLoop);
     timers.init(scope);
 
     cx.suspendMicrotaskProcessing();
-    cx.evaluateString(scope, PRE_HARNESS_SCRIPT, "pre_harness.js", 1, null);
     cx.evaluateString(scope, shimsSource, "platform-shims.js", 1, null);
     cx.evaluateString(scope, harnessSource.toString(), "testharness.js", 1, null);
     if (fetchBase != null) {
@@ -163,14 +167,13 @@ public class WPTTestLauncher {
 
     cx.resumeMicrotaskProcessing();
 
-    // Run pending timers, giving each one its own turn and draining the microtask
-    // queue between turns, as an event loop would. Stop once the harness has
-    // reported completion (or the script threw); any timers still pending then are
-    // abandoned, as if the page were unloaded.
+    // Run pending timers and background async operations (e.g. Fetch), giving
+    // each one its own turn and draining microtasks between turns, as an event
+    // loop would. Stop once the harness has reported completion (or the script
+    // threw); any work still pending then is abandoned, as if the page were
+    // unloaded.
     try {
-      while (!tracker.isComplete() && timers.run(cx, scope)) {
-        cx.processMicrotasks();
-      }
+      eventLoop.runUntil(cx, tracker::isComplete);
     } catch (RhinoException e) {
       // An uncaught exception in a timer callback fails the file, like an
       // uncaught script exception does.

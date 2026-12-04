@@ -1,5 +1,6 @@
 package org.brail.what4j.testrunner;
 
+import org.brail.what4j.EventLoop;
 import org.mozilla.javascript.Callable;
 import org.mozilla.javascript.Context;
 import org.mozilla.javascript.LambdaFunction;
@@ -10,40 +11,26 @@ import org.mozilla.javascript.VarScope;
 
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.PriorityQueue;
-import java.util.Queue;
 
 /**
- * Implement setTimeout and clearTimeout for the test harness, using real wall-clock deadlines on a
- * single-threaded queue of timers.
+ * Implement setTimeout and clearTimeout for the test harness, backed by {@link EventLoop} so timers
+ * interleave cleanly with asynchronous Java operations such as Fetch.
  *
  * <p>Timer IDs are positive integers, as in browsers: no timer can have ID 0, so the {@code
  * clearTimeout(null)} and {@code clearTimeout(undefined)} calls that testharness.js makes when a
  * test without a "timeout" property completes (both convert to 0) are safe no-ops.
  */
 public class MinimalTimers {
-  private final HashMap<Integer, Timer> timers = new HashMap<>();
-  private final Queue<Timer> pending = new PriorityQueue<>();
+  private final EventLoop eventLoop;
+  private final HashMap<Integer, EventLoop.TimerHandle> timers = new HashMap<>();
   private int nextId = 1;
 
-  private static final class Timer implements Comparable<Timer> {
-    final int id;
-    final long deadline;
-    final Callable callback;
-    final Object[] args;
-    boolean cancelled;
+  public MinimalTimers() {
+    this(new EventLoop());
+  }
 
-    Timer(int id, long deadline, Callable callback, Object[] args) {
-      this.id = id;
-      this.deadline = deadline;
-      this.callback = callback;
-      this.args = args;
-    }
-
-    @Override
-    public int compareTo(Timer other) {
-      return Long.compare(deadline, other.deadline);
-    }
+  public MinimalTimers(EventLoop eventLoop) {
+    this.eventLoop = eventLoop;
   }
 
   /**
@@ -64,38 +51,12 @@ public class MinimalTimers {
   }
 
   /**
-   * Fire the next pending timer, sleeping until its deadline if it has not expired yet. Cancelled
-   * timers are discarded without firing.
+   * Fire the next pending timer or event-loop task, sleeping until its deadline if needed.
    *
-   * <p>The caller is expected to process microtasks after each call so that each timer gets its own
-   * event-loop turn, as in a browser.
-   *
-   * @return false if there are no pending timers, true if a timer was fired
+   * @return false if there is no pending work, true if a task or timer ran
    */
   public boolean run(Context cx, VarScope scope) {
-    while (true) {
-      Timer head = pending.peek();
-      if (head == null) {
-        return false;
-      }
-      if (head.cancelled) {
-        pending.remove();
-        timers.remove(head.id);
-        continue;
-      }
-      long now = System.currentTimeMillis();
-      if (head.deadline > now) {
-        sleepUntil(head.deadline);
-        continue;
-      }
-      pending.remove();
-      timers.remove(head.id);
-      // Per the HTML spec, timer callbacks run with this value set to the global
-      // object, so even strict-mode functions observe this === globalThis.
-      var global = ScriptableObject.getTopLevelScope(scope).getGlobalThis();
-      head.callback.call(cx, scope, global, head.args);
-      return true;
-    }
+    return eventLoop.runTurn(cx);
   }
 
   private Object setTimeout(Context cx, VarScope scope, Object thisObj, Object[] args) {
@@ -129,9 +90,17 @@ public class MinimalTimers {
       callback = (c, s, t, a) -> c.evaluateString(s, code, "setTimeout", 1, null);
     }
     int id = nextId++;
-    var timer = new Timer(id, System.currentTimeMillis() + timeout, callback, timerArgs);
-    timers.put(id, timer);
-    pending.add(timer);
+    var handle =
+        eventLoop.schedule(
+            timeout,
+            c -> {
+              timers.remove(id);
+              // Per the HTML spec, timer callbacks run with this value set to the global
+              // object, so even strict-mode functions observe this === globalThis.
+              var global = ScriptableObject.getTopLevelScope(scope).getGlobalThis();
+              callback.call(c, scope, global, timerArgs);
+            });
+    timers.put(id, handle);
     return id;
   }
 
@@ -139,23 +108,11 @@ public class MinimalTimers {
     // The ID argument is optional and defaults to 0; since no timer can have ID 0,
     // clearTimeout(), clearTimeout(null), and clearTimeout(undefined) are no-ops.
     if (args.length >= 1) {
-      var t = timers.get(ScriptRuntime.toInt32(args[0]));
-      if (t != null) {
-        t.cancelled = true;
+      var handle = timers.remove(ScriptRuntime.toInt32(args[0]));
+      if (handle != null) {
+        handle.cancel();
       }
     }
     return Undefined.instance;
-  }
-
-  private static void sleepUntil(long deadline) {
-    long millis = deadline - System.currentTimeMillis();
-    if (millis <= 0) {
-      return;
-    }
-    try {
-      Thread.sleep(millis);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
   }
 }

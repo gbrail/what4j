@@ -8,10 +8,10 @@ bazel_dep(name = "rules_jvm_external", version = "7.1")
 bazel_dep(name = "rhino", version = "2.0.0-SNAPSHOT")
 bazel_dep(name = "rules_rhino", version = "0.0.1")
 
-#local_path_override(
-#    module_name = "rhino",
-#    path = "../rhino",
-#)
+local_path_override(
+    module_name = "rhino",
+    path = "../rhino",
+)
 
 #local_path_override(
 #    module_name = "rules_rhino",
@@ -24,11 +24,11 @@ git_override(
     remote = "https://github.com/gbrail/rules_rhino.git",
 )
 
-git_override(
-    module_name = "rhino",
-    commit = "b95f75d0ee1a974638706863a0b0b135289cea8d",
-    remote = "https://github.com/mozilla/rhino.git",
-)
+#git_override(
+#    module_name = "rhino",
+#    commit = "b95f75d0ee1a974638706863a0b0b135289cea8d",
+#    remote = "https://github.com/mozilla/rhino.git",
+#)
 
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
 

@@ -31,7 +31,7 @@ public class Utils {
 
   public static Path findPath(String pathStr) throws IOException {
     // Bazel uses forward slashes for stuff...
-    var p = "_main/" + pathStr;
+    var p = "_main/" + pathStr.replace('\\', '/');
     var bazelPath =
         Runfiles.preload().withSourceRepository(AutoBazelRepository_Utils.NAME).rlocation(p);
     if (bazelPath == null) {

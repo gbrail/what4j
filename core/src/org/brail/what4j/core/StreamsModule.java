@@ -12,7 +12,8 @@ import java.util.List;
  *
  * <ul>
  *   <li>Readable streams and queuing strategies (Streams: ReadableStream,
- *       ReadableStreamDefaultReader, ReadableStreamDefaultController, CountQueuingStrategy,
+ *       ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController,
+ *       ReadableByteStreamController, ReadableStreamBYOBRequest, CountQueuingStrategy,
  *       ByteLengthQueuingStrategy)
  *   <li>Writable streams (Streams: WritableStream, WritableStreamDefaultWriter,
  *       WritableStreamDefaultController)

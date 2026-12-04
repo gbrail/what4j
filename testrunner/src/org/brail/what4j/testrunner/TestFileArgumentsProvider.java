@@ -64,9 +64,9 @@ public class TestFileArgumentsProvider implements ArgumentsProvider {
               }
             }
             var relPath = searchBaseDir.relativize(p);
-            var relPathStr = relPath.toString();
+            var relPathStr = relPath.toString().replace('\\', '/');
             if (!inResources && p.toFile().isFile() && matches(annotation, fileName, relPathStr)) {
-              files.add(Arguments.of(fileName, pathStr + "/" + relPath));
+              files.add(Arguments.of(fileName, pathStr + "/" + relPathStr));
             }
             return FileVisitResult.CONTINUE;
           }
