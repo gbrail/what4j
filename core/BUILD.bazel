@@ -3,7 +3,7 @@ load("@rules_rhino//java:defs.bzl", "java_test_suite")
 
 java_library(
     name = "core",
-    srcs = glob(["src/**/*.java"]),
+    srcs = glob(["src/main/java/**/*.java"]),
     resources = glob(["scripts/**"]),
     visibility = ["//visibility:public"],
     deps = [
@@ -14,7 +14,7 @@ java_library(
 
 java_test_suite(
     name = "core_tests",
-    srcs = glob(["test/**/*Test.java"]),
+    srcs = glob(["src/test/java/**/*Test.java"]),
     data = ["//:wpt_source"],
     deps = [
         ":core",

@@ -12,7 +12,7 @@ filegroup(
 
 java_library(
     name = "testrunner",
-    srcs = glob(["src/**/*.java"]),
+    srcs = glob(["src/main/java/**/*.java"]),
     resources = glob(["scripts/*.js"]) + ["//:harness_source"],
     visibility = ["//visibility:public"],
     deps = [
@@ -27,7 +27,7 @@ java_library(
 
 junit5_test(
     name = "smoke_test",
-    srcs = ["test/org/brail/what4j/testrunner/tests/SmokeTest.java"],
+    srcs = ["src/test/java/org/brail/what4j/testrunner/tests/SmokeTest.java"],
     data = [
         ":testdata",
     ],
@@ -42,7 +42,7 @@ junit5_test(
 
 junit5_test(
     name = "timers_test",
-    srcs = ["test/org/brail/what4j/testrunner/tests/TimersTest.java"],
+    srcs = ["src/test/java/org/brail/what4j/testrunner/tests/TimersTest.java"],
     data = [
         ":testdata",
     ],
@@ -57,7 +57,7 @@ junit5_test(
 
 junit5_test(
     name = "base_test_smoke_test",
-    srcs = ["test/org/brail/what4j/testrunner/tests/BaseTestSmokeTest.java"],
+    srcs = ["src/test/java/org/brail/what4j/testrunner/tests/BaseTestSmokeTest.java"],
     data = [
         ":testdata",
     ],
