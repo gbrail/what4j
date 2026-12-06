@@ -77,6 +77,45 @@ const kCloseAlgorithm = Symbol("closeAlgorithm");
 const kAbortAlgorithm = Symbol("abortAlgorithm");
 const kAbortController = Symbol("abortController");
 
+const DefaultAbortController =
+    typeof AbortController !== "undefined"
+        ? AbortController
+        : function AbortController() {
+            let aborted = false;
+            let reason = undefined;
+            const listeners = [];
+            this.signal = {
+              get aborted() {
+                return aborted;
+              },
+              get reason() {
+                return reason;
+              },
+              addEventListener: function (type, listener) {
+                if (type === "abort") listeners.push(listener);
+              },
+              removeEventListener: function (type, listener) {
+                const idx = listeners.indexOf(listener);
+                if (idx >= 0) listeners.splice(idx, 1);
+              },
+            };
+            this.abort = function (r) {
+              if (!aborted) {
+                aborted = true;
+                reason =
+                    r !== undefined
+                        ? r
+                        : new (typeof DOMException !== "undefined" ? DOMException : Error)(
+                            "This operation was aborted", "AbortError");
+                for (let i = 0; i < listeners.length; i++) {
+                  try {
+                    listeners[i].call(this.signal);
+                  } catch (e) {}
+                }
+              }
+            };
+          };
+
 // WritableStreamDefaultWriter slots.
 const kReadyPromise = Symbol("readyPromise");
 
@@ -2766,7 +2805,10 @@ function setUpWritableDefaultController(
   controller[kStream] = stream;
   stream[kController] = controller;
   resetQueue(controller);
-  controller[kAbortController] = new AbortController();
+  controller[kAbortController] =
+      typeof AbortController !== "undefined"
+          ? new AbortController()
+          : new DefaultAbortController();
   controller[kStarted] = false;
   controller[kStrategySizeAlgorithm] = sizeAlgorithm;
   controller[kStrategyHighWaterMark] = highWaterMark;

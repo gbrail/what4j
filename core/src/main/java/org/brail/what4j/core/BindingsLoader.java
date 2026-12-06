@@ -2,6 +2,7 @@ package org.brail.what4j.core;
 
 import org.brail.what4j.bindings.Encoding;
 import org.brail.what4j.bindings.Fetch;
+import org.brail.what4j.bindings.FsBinding;
 import org.brail.what4j.bindings.ICU;
 import org.brail.what4j.bindings.Microtask;
 import org.brail.what4j.bindings.Performance;
@@ -27,6 +28,7 @@ public class BindingsLoader {
     BINDINGS.put("ICU", ICU::init);
     BINDINGS.put("encoding", Encoding::init);
     BINDINGS.put("fetch", Fetch::init);
+    BINDINGS.put("fs", FsBinding::init);
     BINDINGS.put("internal", (cx, scope) -> cx.newObject(scope));
     BINDINGS.put("microtask", Microtask::init);
     BINDINGS.put("performance", Performance::init);
