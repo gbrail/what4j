@@ -52,8 +52,9 @@ public final class HttpClientFetchTransport implements FetchTransport {
     HttpRequest.BodyPublisher publisher;
     if (request.bodyPublisher() != null) {
       publisher = HttpRequest.BodyPublishers.fromPublisher(request.bodyPublisher());
-    } else if (request.bodyBytes() != null) {
-      publisher = HttpRequest.BodyPublishers.ofByteArray(request.bodyBytes());
+    } else if (request.bodyBuffer() != null) {
+      publisher =
+          HttpRequest.BodyPublishers.fromPublisher(new SingleBufferPublisher(request.bodyBuffer()));
     } else {
       publisher = HttpRequest.BodyPublishers.noBody();
     }
@@ -241,6 +242,35 @@ public final class HttpClientFetchTransport implements FetchTransport {
         terminated = true;
       }
       listener.onEnd();
+    }
+  }
+
+  /** A {@link Flow.Publisher} that emits a single {@link ByteBuffer} then completes. */
+  private static final class SingleBufferPublisher implements Flow.Publisher<ByteBuffer> {
+    private final ByteBuffer buffer;
+
+    SingleBufferPublisher(ByteBuffer buffer) {
+      this.buffer = buffer;
+    }
+
+    @Override
+    public void subscribe(Flow.Subscriber<? super ByteBuffer> subscriber) {
+      subscriber.onSubscribe(
+          new Flow.Subscription() {
+            private boolean emitted = false;
+
+            @Override
+            public void request(long n) {
+              if (n > 0 && !emitted) {
+                emitted = true;
+                subscriber.onNext(buffer);
+                subscriber.onComplete();
+              }
+            }
+
+            @Override
+            public void cancel() {}
+          });
     }
   }
 }

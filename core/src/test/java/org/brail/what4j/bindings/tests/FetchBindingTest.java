@@ -155,6 +155,55 @@ public class FetchBindingTest {
   }
 
   @Test
+  public void fetchPostArrayBufferExactSizeBody() {
+    String url = server.baseUrl("/fetch/api/resources/echo-content.py");
+    cx.evaluateString(
+        scope,
+        "var echoed = null; var err = null;"
+            + "var buf = new ArrayBuffer(12);"
+            + "var view = new Uint8Array(buf);"
+            + "var payload = 'hello-what4j';"
+            + "for (var i = 0; i < payload.length; i++) view[i] = payload.charCodeAt(i);"
+            + "fetch('"
+            + url
+            + "', { method: 'POST', body: buf })"
+            + "  .then(function(r) { return r.text(); })"
+            + "  .then(function(t) { echoed = t; }, function(e) { err = e; });",
+        "test.js",
+        1,
+        null);
+    what4j.getEventLoop().runUntilIdle(cx);
+    Object err = scope.get("err", scope);
+    assertTrue(
+        err == null || org.mozilla.javascript.Undefined.isUndefined(err), String.valueOf(err));
+    assertEquals("hello-what4j", Context.toString(scope.get("echoed", scope)));
+  }
+
+  @Test
+  public void fetchPostTypedArrayBody() {
+    String url = server.baseUrl("/fetch/api/resources/echo-content.py");
+    cx.evaluateString(
+        scope,
+        "var echoed = null; var err = null;"
+            + "var payload = 'typed-array-body';"
+            + "var bytes = new Uint8Array(payload.length);"
+            + "for (var i = 0; i < payload.length; i++) bytes[i] = payload.charCodeAt(i);"
+            + "fetch('"
+            + url
+            + "', { method: 'POST', body: bytes })"
+            + "  .then(function(r) { return r.text(); })"
+            + "  .then(function(t) { echoed = t; }, function(e) { err = e; });",
+        "test.js",
+        1,
+        null);
+    what4j.getEventLoop().runUntilIdle(cx);
+    Object err = scope.get("err", scope);
+    assertTrue(
+        err == null || org.mozilla.javascript.Undefined.isUndefined(err), String.valueOf(err));
+    assertEquals("typed-array-body", Context.toString(scope.get("echoed", scope)));
+  }
+
+  @Test
   public void fetchFollowsRedirectAndSetsRedirected() {
     String url =
         server.baseUrl("/fetch/api/resources/redirect.py?location=/fetch/api/resources/data.json");

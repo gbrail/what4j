@@ -71,7 +71,7 @@ public final class Fetch {
     var transport = getTransport(scope);
     var ended = new AtomicBoolean(false);
 
-    byte[] bodyBytes = null;
+    ByteBuffer bodyBuffer = null;
     StreamingRequestPublisher bodyPublisher = null;
     Object bodyArg = args[3];
     if (isStreamingBody(bodyArg)) {
@@ -80,7 +80,7 @@ public final class Fetch {
       Callable cancelCb = getCallback(streamCallbacks, "cancel");
       bodyPublisher = new StreamingRequestPublisher(cx, scope, eventLoop, pullCb, cancelCb);
     } else {
-      bodyBytes = extractBodyBytes(bodyArg);
+      bodyBuffer = extractBodyBuffer(bodyArg);
     }
 
     Runnable finishAsync =
@@ -91,7 +91,7 @@ public final class Fetch {
         };
 
     eventLoop.beginAsync();
-    var req = new FetchRequest(method, url, headers, bodyBytes, bodyPublisher);
+    var req = new FetchRequest(method, url, headers, bodyBuffer, bodyPublisher);
     FetchHandle handle;
     try {
       final StreamingRequestPublisher pubRef = bodyPublisher;
@@ -248,7 +248,11 @@ public final class Fetch {
     return result;
   }
 
-  private static byte[] extractBodyBytes(Object arg) {
+  /**
+   * Extracts a {@link ByteBuffer} from a {@code BodyInit} argument. ArrayBuffer/TypedArray sources
+   * are served zero-copy; other types trigger a copy wrapped in a heap-backed buffer.
+   */
+  private static ByteBuffer extractBodyBuffer(Object arg) {
     if (arg == null || Undefined.isUndefined(arg)) {
       return null;
     }
@@ -258,9 +262,7 @@ public final class Fetch {
         throw ScriptRuntime.typeError("Cannot send detached ArrayBuffer");
       }
       bb.rewind();
-      byte[] bytes = new byte[bb.limit()];
-      bb.get(bytes);
-      return bytes;
+      return bb.duplicate();
     }
     if (arg instanceof NativeArrayBufferView view) {
       ByteBuffer bb = view.getBuffer().getByteBuffer();
@@ -269,11 +271,10 @@ public final class Fetch {
       }
       int offset = view.getByteOffset();
       int length = view.getByteLength();
+      bb = bb.duplicate();
       bb.position(offset);
       bb.limit(offset + length);
-      byte[] bytes = new byte[length];
-      bb.get(bytes);
-      return bytes;
+      return bb;
     }
     throw ScriptRuntime.typeError("Request body must be an ArrayBuffer or ArrayBufferView");
   }
@@ -385,7 +386,7 @@ public final class Fetch {
     }
 
     private Object onJsPush(Context cx, VarScope s, Object self, Object[] args) {
-      byte[] bytes = extractBodyBytes(args.length > 0 ? args[0] : Undefined.instance);
+      ByteBuffer bb = extractBodyBuffer(args.length > 0 ? args[0] : Undefined.instance);
       Flow.Subscriber<? super ByteBuffer> sub;
       boolean needMore = false;
       synchronized (lock) {
@@ -393,7 +394,8 @@ public final class Fetch {
           return Undefined.instance;
         }
         sub = subscriber;
-        if (bytes.length > 0) {
+        boolean hasData = bb != null && bb.remaining() > 0;
+        if (hasData) {
           if (demand > 0 && demand != Long.MAX_VALUE) {
             demand--;
           }
@@ -403,12 +405,12 @@ public final class Fetch {
             needMore = true;
           }
         } else {
-          // Empty Uint8Array chunk: immediately pull again without consuming demand.
+          // Empty chunk: immediately pull again without consuming demand.
           needMore = true;
         }
       }
-      if (bytes.length > 0 && sub != null) {
-        sub.onNext(ByteBuffer.wrap(bytes));
+      if (bb != null && bb.remaining() > 0 && sub != null) {
+        sub.onNext(bb);
       }
       if (needMore) {
         schedulePull();
